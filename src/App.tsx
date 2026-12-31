@@ -1,27 +1,15 @@
 import { useEffect, useState, useRef } from "react";
+import {
+  AniListError,
+  fetchAnimeDetails,
+  type AnimeDetails,
+  type AnimeXml,
+} from "./anilist";
 
-interface AnimeXml {
-  id: string;
-  title: string;
-  status: string;
-}
-
-interface JikanAnime {
-  mal_id: number;
-  title: string;
-  title_english?: string;
-  images: {
-    jpg: {
-      image_url: string;
-      large_image_url?: string;
-    };
-  };
-  synopsis: string | null;
-  episodes: number | null;
-  type: string | null;
-  status: string | null;
-  score: number | null;
-}
+// One AniList request covers this many shows
+const BATCH_SIZE = 25;
+// Load the next batch once fewer than this many upcoming shows are ready
+const SHOWS_AHEAD = 5;
 
 // Fisher–Yates shuffle
 function shuffleArray<T>(array: T[]): T[] {
@@ -36,18 +24,22 @@ function shuffleArray<T>(array: T[]): T[] {
 function App() {
   const [animeList, setAnimeList] = useState<AnimeXml[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [jikanData, setJikanData] = useState<JikanAnime | null>(null);
+  const [details, setDetails] = useState<Record<string, AnimeDetails>>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [_choices, setChoices] = useState<Record<string, "liked" | "disliked">>(
     {}
   );
-  const [likedShows, setLikedShows] = useState<JikanAnime[]>([]);
+  const [likedShows, setLikedShows] = useState<AnimeDetails[]>([]);
   const [isCooldown, setIsCooldown] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
 
-  // 🧠 Prefetch cache (in-memory)
-  const cacheRef = useRef<Record<string, JikanAnime>>({});
+  // The AniList request in progress, if any
+  const requestRef = useRef<AbortController | null>(null);
+
+  const currentAnime = animeList[currentIndex];
+  const currentDetails = currentAnime && details[currentAnime.id];
 
   // 1️⃣ Load and shuffle XML
   useEffect(() => {
@@ -80,61 +72,35 @@ function App() {
       });
   }, []);
 
-  // 2️⃣ Fetch + prefetch Jikan data
+  // 2️⃣ Fetch AniList data for the current show and the ones after it
   useEffect(() => {
-    const anime = animeList[currentIndex];
-    if (!anime) {
-      setJikanData(null);
-      return;
-    }
+    if (loadError || requestRef.current) return;
 
-    const loadAnimeData = async (id: string) => {
-      // Check if cached
-      if (cacheRef.current[id]) {
-        setJikanData(cacheRef.current[id]);
-        return;
-      }
+    const isMissing = (anime: AnimeXml) => !details[anime.id];
+    const upcoming = animeList.slice(currentIndex, currentIndex + BATCH_SIZE);
+    if (!upcoming.slice(0, SHOWS_AHEAD).some(isMissing)) return;
 
-      const idNum = parseInt(id, 10);
-      if (isNaN(idNum)) return;
+    const controller = new AbortController();
+    requestRef.current = controller;
 
-      try {
-        const res = await fetch(`https://api.jikan.moe/v4/anime/${idNum}`);
-        if (!res.ok) throw new Error(`Jikan fetch failed: ${res.status}`);
-        const json = await res.json();
-        cacheRef.current[id] = json.data as JikanAnime;
-        setJikanData(json.data as JikanAnime);
-      } catch (err) {
-        console.error("Jikan fetch error:", err);
-        setJikanData(null);
-      }
-    };
-
-    loadAnimeData(anime.id);
-
-    // Prefetch next 3 anime
-    const prefetchNext = async () => {
-      for (let i = currentIndex + 1; i < currentIndex + 4; i++) {
-        const next = animeList[i];
-        if (!next || cacheRef.current[next.id]) continue;
-
-        const idNum = parseInt(next.id, 10);
-        if (isNaN(idNum)) continue;
-
-        try {
-          await new Promise((resolve) => setTimeout(resolve, 900));
-          const res = await fetch(`https://api.jikan.moe/v4/anime/${idNum}`);
-          if (!res.ok) continue;
-          const json = await res.json();
-          cacheRef.current[next.id] = json.data as JikanAnime;
-        } catch (err) {
-          console.warn("Prefetch failed:", err);
-        }
-      }
-    };
-
-    prefetchNext();
-  }, [animeList, currentIndex]);
+    fetchAnimeDetails(upcoming.filter(isMissing), controller)
+      .then((loaded) => {
+        // A newly uploaded list replaces the request
+        if (requestRef.current !== controller) return;
+        requestRef.current = null;
+        setDetails((prev) => ({ ...prev, ...loaded }));
+      })
+      .catch((err) => {
+        if (requestRef.current !== controller) return;
+        requestRef.current = null;
+        console.error("AniList fetch error:", err);
+        setLoadError(
+          err instanceof AniListError
+            ? err.message
+            : "Couldn't load anime details from AniList. Check your connection and try again."
+        );
+      });
+  }, [animeList, currentIndex, details, loadError]);
 
   // 3️⃣ Handle like/dislike
   const handleChoice = (choice: "liked" | "disliked") => {
@@ -147,15 +113,16 @@ function App() {
     }, 1000);
 
     const anime = animeList[currentIndex];
-    if (!anime || !jikanData) return;
+    if (!anime || !currentDetails) return;
 
     setChoices((prev) => ({ ...prev, [anime.id]: choice }));
 
     if (choice === "liked") {
-      setLikedShows((prev) => [...prev, jikanData]);
+      setLikedShows((prev) => [...prev, currentDetails]);
     }
 
     setCurrentIndex((i) => i + 1);
+    setLoadError(null); // Retry a batch that failed to load in the background
   };
 
   // 4️⃣ Handle file upload
@@ -183,12 +150,13 @@ function App() {
         }));
 
         localStorage.setItem("userAnimeXml", xmlContent);
+        requestRef.current?.abort();
+        requestRef.current = null;
         setAnimeList(shuffleArray(parsed));
         setCurrentIndex(0);
-        setJikanData(null);
+        setLoadError(null);
         setChoices({});
         setLikedShows([]);
-        cacheRef.current = {};
         setShowUpload(false);
       } catch (err) {
         console.error("Failed to parse XML:", err);
@@ -233,8 +201,6 @@ function App() {
   const cancelClear = () => {
     setShowClearConfirm(false);
   };
-
-  const currentAnime = animeList[currentIndex];
 
   return (
     <div className="min-h-screen flex flex-col items-center bg-neutral-950 text-white">
@@ -377,7 +343,7 @@ function App() {
       )}
 
       {/* Main Picker */}
-      {currentAnime && jikanData ? (
+      {currentAnime && currentDetails ? (
         <div
           className="relative flex flex-col items-center bg-neutral-900 p-6 rounded-xl w-full max-w-xs mb-10 mt-10
              before:absolute before:inset-0 before:rounded-xl before:border-t before:border-white/15
@@ -385,26 +351,41 @@ function App() {
              shadow-[0_10px_25px_rgba(0,0,0,0.6),0_2px_8px_rgba(0,0,0,0.3)]
              overflow-hidden"
         >
-          <img
-            src={jikanData.images.jpg.large_image_url}
-            alt={jikanData.title}
-            className="rounded-lg mb-4 object-contain w-auto h-auto"
-          />
+          {currentDetails.cover && (
+            <img
+              src={currentDetails.cover}
+              alt={currentDetails.title}
+              className="rounded-lg mb-4 object-contain w-auto h-auto"
+            />
+          )}
           <div className="text-center mb-4">
-            {jikanData.title_english && (
-              <h2 className="text-3xl font-bold ">{jikanData.title_english}</h2>
-            )}
-            <h2 className="text-sm text-stone-400 italic pt-3">
-              {jikanData.title}
+            <h2 className="text-3xl font-bold ">
+              {currentDetails.englishTitle ?? currentDetails.title}
             </h2>
+            {currentDetails.englishTitle && (
+              <h2 className="text-sm text-stone-400 italic pt-3">
+                {currentDetails.title}
+              </h2>
+            )}
           </div>
           <p className="text-lg text-zinc-300 mb-4 text-center">
-            {jikanData.type ?? "Unknown"} • {jikanData.episodes ?? "?"} eps • ⭐{" "}
-            {jikanData.score ?? "N/A"}
+            {currentDetails.type ?? "Unknown"} •{" "}
+            {currentDetails.episodes ?? "?"} eps • ⭐{" "}
+            {currentDetails.score ?? "N/A"}
           </p>
           <p className="text-sm text-zinc-400 mb-6">
             Status: {currentAnime.status || "N/A"}
           </p>
+        </div>
+      ) : currentAnime && loadError ? (
+        <div role="alert" className="text-zinc-400 mt-12 text-center mb-10 px-4">
+          <p className="mb-4">{loadError}</p>
+          <button
+            onClick={() => setLoadError(null)}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition cursor-pointer"
+          >
+            Try again
+          </button>
         </div>
       ) : (
         <div className="text-zinc-400 mt-12 text-center mb-10">
@@ -426,6 +407,7 @@ function App() {
       <div className="flex gap-20 pb-10 mb-10">
         <button
           title="Dislike"
+          disabled={!currentDetails}
           onClick={() => handleChoice("disliked")}
           className="relative flex items-center justify-center w-14 h-14 
              bg-neutral-800 rounded-full
@@ -433,7 +415,7 @@ function App() {
              before:absolute before:inset-0 before:rounded-full before:border-t before:border-white/15
              after:absolute after:inset-0 after:rounded-full after:border-b after:border-black/40
              shadow-[0_8px_20px_rgba(0,0,0,0.5),0_2px_6px_rgba(0,0,0,0.3)]
-             overflow-hidden cursor-pointer"
+             overflow-hidden cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -453,6 +435,7 @@ function App() {
         </button>
         <button
           title="like"
+          disabled={!currentDetails}
           onClick={() => handleChoice("liked")}
           className="relative flex items-center justify-center w-14 h-14 
              bg-neutral-800 rounded-full
@@ -460,7 +443,7 @@ function App() {
              before:absolute before:inset-0 before:rounded-full before:border-t before:border-white/15
              after:absolute after:inset-0 after:rounded-full after:border-b after:border-black/40
              shadow-[0_8px_20px_rgba(0,0,0,0.5),0_2px_6px_rgba(0,0,0,0.3)]
-             overflow-hidden cursor-pointer"
+             overflow-hidden cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -490,18 +473,20 @@ function App() {
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-6">
                 {likedShows.map((anime) => (
                   <div
-                    key={anime.mal_id}
+                    key={anime.id}
                     className="relative flex flex-col items-center bg-zinc-900 rounded-lg p-3 shadow hover:bg-zinc-800 transition
                        before:absolute before:inset-0 before:rounded-lg before:border-t before:border-white/10
                        after:absolute after:inset-0 after:rounded-lg after:border-b after:border-black/40
                        shadow-[0_8px_20px_rgba(0,0,0,0.5),0_2px_6px_rgba(0,0,0,0.3)]
                        overflow-hidden"
                   >
-                    <img
-                      src={anime.images.jpg.image_url}
-                      alt={anime.title}
-                      className="w-full h-auto rounded-md mb-2"
-                    />
+                    {anime.thumbnail && (
+                      <img
+                        src={anime.thumbnail}
+                        alt={anime.title}
+                        className="w-full h-auto rounded-md mb-2"
+                      />
+                    )}
                     <p className="text-center text-sm font-medium">
                       {anime.title}
                     </p>
